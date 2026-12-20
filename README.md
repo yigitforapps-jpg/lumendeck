@@ -13,7 +13,11 @@
   <a href="https://buymeacoffee.com/yegwt"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-yegwt-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" /></a>
 </p>
 
-*No Electron · No WebView · No external runtime · Single portable `.exe` · Direct hardware DDC/CI + Kelvin Night Warmth*
+*No Electron · No WebView · No external runtime · Single portable `.exe` · Direct hardware DDC/CI + Software Gamma Contrast + Kelvin Night Warmth*
+
+<br />
+
+<img src="docs/screenshot.png" alt="LumenDeck Dark Neumorphism UI" width="760" />
 
 </div>
 

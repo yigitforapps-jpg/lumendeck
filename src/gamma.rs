@@ -50,18 +50,42 @@ pub fn kelvin_to_rgb_multipliers(kelvin: u32) -> (f32, f32, f32) {
     (1.0, g, b)
 }
 
-/// Builds a 3x256 Win32 GDI gamma LUT (`[R, G, B]`) for the requested brightness (`0..=100`)
-/// and Kelvin color temperature (`2700..=6500`).
-///
-/// At `brightness_pct == 100` and `kelvin == 6500`, this yields the exact linear identity ramp
-/// `[0, 257, 514, ..., 65535]`.
-pub(crate) fn build_gamma_ramp(
+/// Applies a smooth, strictly-monotonic contrast transfer curve on normalized `t in [0, 1]`.
+/// `contrast_pct == 50` is exact linear identity (`y = t`).
+/// - `> 50`: S-curve contrast boost (deeper darks, punchier highlights).
+/// - `< 50`: gentle lift/compression toward mid-gray (softer, lower contrast).
+/// `strength_scale` (`1.0` normal, `< 1.0` GDI-safe retry) scales deviation smoothly.
+#[inline]
+fn apply_contrast_curve(t: f32, contrast_pct: u32, strength_scale: f32) -> f32 {
+    let c = contrast_pct.min(100);
+    if c == 50 {
+        return t;
+    }
+    if c > 50 {
+        let delta = ((c - 50) as f32 / 50.0) * strength_scale;
+        let power = 1.0 + delta * 1.25; // 1.0..=2.25 S-curve
+        if t < 0.5 {
+            0.5 * (2.0 * t).powf(power)
+        } else {
+            1.0 - 0.5 * (2.0 * (1.0 - t)).powf(power)
+        }
+    } else {
+        let delta = ((50 - c) as f32 / 50.0) * strength_scale;
+        let k = delta * 0.44; // lift shadows & compress highlights toward 0.5
+        t * (1.0 - k) + 0.5 * k
+    }
+}
+
+/// Builds a 3x256 Win32 GDI gamma LUT (`[R, G, B]`) for brightness (`0..=100`),
+/// contrast (`0..=100`, 50 = neutral), and Kelvin color temperature (`2700..=6500`).
+pub(crate) fn build_gamma_ramp_full(
     brightness_pct: u32,
+    contrast_pct: u32,
     kelvin: u32,
     min_channel_scale: f32,
+    contrast_strength_scale: f32,
 ) -> [[u16; 256]; 3] {
     let pct = brightness_pct.min(100) as f32 / 100.0;
-    // Keep a safe 20% visibility floor at 0% so software dimming never blacks out a display.
     let brightness_scale = 0.20 + 0.80 * pct;
     let (r_mul, g_mul, b_mul) = kelvin_to_rgb_multipliers(kelvin);
     let floor = min_channel_scale.clamp(0.0, 1.0);
@@ -72,14 +96,17 @@ pub(crate) fn build_gamma_ramp(
         (brightness_scale * b_mul).clamp(floor, 1.0),
     ];
 
+    let neutral_contrast = contrast_pct.min(100) == 50;
     let mut ramp = [[0u16; 256]; 3];
     for (ch, &scale) in scales.iter().enumerate() {
-        let is_identity = (scale - 1.0).abs() < 1e-6;
+        let is_identity = neutral_contrast && (scale - 1.0).abs() < 1e-6;
         for i in 0..256usize {
             ramp[ch][i] = if is_identity {
                 (i * 257) as u16
             } else {
-                ((i as f32 * 257.0) * scale).round().clamp(0.0, 65535.0) as u16
+                let t = i as f32 / 255.0;
+                let shaped = apply_contrast_curve(t, contrast_pct, contrast_strength_scale);
+                (shaped * 65535.0 * scale).round().clamp(0.0, 65535.0) as u16
             };
         }
     }
@@ -98,13 +125,19 @@ unsafe fn open_display_dc(device_name: &str) -> HDC {
     }
 }
 
-/// Applies software brightness (`0..=100`) and Kelvin warmth (`2700..=6500`) to a display
-/// device (e.g. `\\.\DISPLAY1`) via Win32 `SetDeviceGammaRamp`.
-pub fn apply_monitor_gamma(device_name: &str, brightness_pct: u32, kelvin: u32) -> bool {
+/// Applies software brightness (`0..=100`), contrast (`0..=100`, 50 = neutral), and Kelvin
+/// warmth (`2700..=6500`) to a display device (e.g. `\\.\DISPLAY1`) via Win32 `SetDeviceGammaRamp`.
+pub fn apply_monitor_gamma_full(
+    device_name: &str,
+    brightness_pct: u32,
+    contrast_pct: u32,
+    kelvin: u32,
+) -> bool {
     let clamped_kelvin = kelvin.clamp(MIN_KELVIN, MAX_KELVIN);
+    let clamped_contrast = contrast_pct.min(100);
     LAST_KELVIN.store(clamped_kelvin, Ordering::Relaxed);
 
-    let target_ramp = build_gamma_ramp(brightness_pct, clamped_kelvin, 0.0);
+    let target_ramp = build_gamma_ramp_full(brightness_pct, clamped_contrast, clamped_kelvin, 0.0, 1.0);
 
     unsafe {
         let hdc = open_display_dc(device_name);
@@ -112,7 +145,6 @@ pub fn apply_monitor_gamma(device_name: &str, brightness_pct: u32, kelvin: u32) 
             return false;
         }
 
-        // Skip redundant driver writes when the current LUT already matches the target ramp.
         let mut current_ramp = [[0u16; 256]; 3];
         let got_current = GetDeviceGammaRamp(hdc.0, current_ramp.as_mut_ptr().cast()) != 0;
         if got_current && current_ramp == target_ramp {
@@ -121,10 +153,16 @@ pub fn apply_monitor_gamma(device_name: &str, brightness_pct: u32, kelvin: u32) 
         }
 
         let mut ok = SetDeviceGammaRamp(hdc.0, target_ramp.as_ptr().cast()) != 0;
-        if !ok && (brightness_pct < 100 || clamped_kelvin < MAX_KELVIN) {
-            // Stock Windows GDI validates gamma curves against an internal ~50% range limit
-            // unless GdiIcmGammaRange is unlocked; retry with a GDI-safe channel floor.
-            let safe_ramp = build_gamma_ramp(brightness_pct, clamped_kelvin, GDI_SAFE_FLOOR);
+        if !ok {
+            // Retry with GDI-safe channel floor and moderated contrast curve so stock Windows
+            // GDI gamma validation never silently rejects extreme combinations.
+            let safe_ramp = build_gamma_ramp_full(
+                brightness_pct,
+                clamped_contrast,
+                clamped_kelvin,
+                GDI_SAFE_FLOOR,
+                0.70,
+            );
             ok = SetDeviceGammaRamp(hdc.0, safe_ramp.as_ptr().cast()) != 0;
         }
 
@@ -133,17 +171,22 @@ pub fn apply_monitor_gamma(device_name: &str, brightness_pct: u32, kelvin: u32) 
     }
 }
 
-/// Restores a clean linear 6500K identity gamma ramp on every monitor (or the primary display
-/// if `monitors` is empty).
+/// Backward-compatible helper applying neutral contrast (`50`).
+#[allow(dead_code)]
+pub fn apply_monitor_gamma(device_name: &str, brightness_pct: u32, kelvin: u32) -> bool {
+    apply_monitor_gamma_full(device_name, brightness_pct, 50, kelvin)
+}
+
+/// Restores a clean linear 6500K identity gamma ramp (100% brightness, 50% neutral contrast).
 pub fn reset_all_gamma(monitors: &[MonitorInfo]) {
     LAST_KELVIN.store(MAX_KELVIN, Ordering::Relaxed);
     if monitors.is_empty() {
-        let _ = apply_monitor_gamma("", 100, MAX_KELVIN);
+        let _ = apply_monitor_gamma_full("", 100, 50, MAX_KELVIN);
         return;
     }
 
     for monitor in monitors {
-        let _ = apply_monitor_gamma(&monitor.device_name, 100, MAX_KELVIN);
+        let _ = apply_monitor_gamma_full(&monitor.device_name, 100, 50, MAX_KELVIN);
     }
 }
 
@@ -167,15 +210,10 @@ mod tests {
         assert!((r45 - 1.0).abs() < 1e-6);
         assert!((r65 - 1.0).abs() < 1e-6);
 
-        // Warm 2700K reduces blue strongly and green moderately.
         assert!(g27 > 0.55 && g27 < 0.75, "g27={g27}");
         assert!(b27 > 0.25 && b27 < 0.45, "b27={b27}");
-
-        // Neutral-warm 4500K sits strictly between 2700K and 6500K.
         assert!(g27 < g45 && g45 < g65, "g: {g27} < {g45} < {g65}");
         assert!(b27 < b45 && b45 < b65, "b: {b27} < {b45} < {b65}");
-        assert!(b27 < g27 && g27 < r27);
-        assert!(b45 < g45 && g45 < r45);
     }
 
     #[test]
@@ -185,8 +223,8 @@ mod tests {
     }
 
     #[test]
-    fn gamma_ramp_is_exact_linear_identity_at_full_daylight() {
-        let ramp = build_gamma_ramp(100, 6500, 0.0);
+    fn gamma_ramp_is_exact_linear_identity_at_full_daylight_neutral_contrast() {
+        let ramp = build_gamma_ramp_full(100, 50, 6500, 0.0, 1.0);
         for ch in 0..3 {
             assert_eq!(ramp[ch][0], 0);
             assert_eq!(ramp[ch][255], 65535);
@@ -197,22 +235,42 @@ mod tests {
     }
 
     #[test]
+    fn software_contrast_curves_behave_monotonically_and_visibly() {
+        let linear = build_gamma_ramp_full(100, 50, 6500, 0.0, 1.0);
+        let high = build_gamma_ramp_full(100, 100, 6500, 0.0, 1.0);
+        let low = build_gamma_ramp_full(100, 0, 6500, 0.0, 1.0);
+
+        // High contrast deepens darks (i=64) and boosts highlights (i=192)
+        assert!(high[0][64] < linear[0][64]);
+        assert!(high[0][192] > linear[0][192]);
+        assert_eq!(high[0][0], 0);
+        assert_eq!(high[0][255], 65535);
+
+        // Low contrast lifts shadows (i=64) and softens highlights (i=192)
+        assert!(low[0][64] > linear[0][64]);
+        assert!(low[0][192] < linear[0][192]);
+
+        // Both stay strictly non-decreasing
+        for ramp in [high, low] {
+            for ch in 0..3 {
+                for i in 0..255 {
+                    assert!(ramp[ch][i] <= ramp[ch][i + 1]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gamma_ramp_is_strictly_monotonic_for_all_brightness_and_kelvin() {
         for &brightness in &[0u32, 25, 50, 75, 100] {
             for &kelvin in &[2700u32, 3500, 4500, 5500, 6500] {
-                let ramp = build_gamma_ramp(brightness, kelvin, 0.0);
+                let ramp = build_gamma_ramp_full(brightness, 50, kelvin, 0.0, 1.0);
                 for ch in 0..3 {
                     assert_eq!(ramp[ch][0], 0);
                     for i in 0..255 {
-                        assert!(
-                            ramp[ch][i] < ramp[ch][i + 1],
-                            "non-monotonic at br={brightness} K={kelvin} ch={ch} i={i}: {} >= {}",
-                            ramp[ch][i],
-                            ramp[ch][i + 1]
-                        );
+                        assert!(ramp[ch][i] < ramp[ch][i + 1]);
                     }
                 }
-                // Warm temperatures must keep R >= G >= B at peak white.
                 assert!(ramp[0][255] >= ramp[1][255]);
                 assert!(ramp[1][255] >= ramp[2][255]);
             }

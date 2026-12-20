@@ -1,6 +1,6 @@
 use crate::config::{default_config, load_config, preset_values, save_config};
 use crate::ddcci::MonitorManager;
-use crate::gamma::{apply_monitor_gamma, kelvin_to_rgb_multipliers, reset_all_gamma};
+use crate::gamma::{apply_monitor_gamma_full, kelvin_to_rgb_multipliers, reset_all_gamma};
 use crate::tray::{is_startup_enabled, set_startup_enabled};
 use crate::types::{DisplayPreset, LumenConfig};
 use std::ffi::OsStr;
@@ -507,23 +507,29 @@ impl LumenUi {
         let k = self.config.kelvin.clamp(KELVIN_MIN, KELVIN_MAX);
         for m in self.manager.monitors() {
             if m.supports_ddcci {
-                // Hardware DDC/CI controls backlight brightness; gamma only applies Kelvin tint
-                if k >= KELVIN_MAX {
-                    let _ = apply_monitor_gamma(&m.device_name, 100, KELVIN_MAX);
-                } else {
-                    let _ = apply_monitor_gamma(&m.device_name, 100, k);
-                }
+                // Hardware DDC/CI controls backlight brightness/contrast; gamma only applies Kelvin tint
+                let _ = apply_monitor_gamma_full(&m.device_name, 100, 50, k);
             } else {
-                // Software gamma fallback handles both brightness dimming and Kelvin warmth
-                let _ = apply_monitor_gamma(&m.device_name, m.brightness.min(100), k);
+                // Software gamma handles brightness, contrast AND Kelvin warmth together!
+                let _ = apply_monitor_gamma_full(
+                    &m.device_name,
+                    m.brightness.min(100),
+                    m.contrast.min(100),
+                    k,
+                );
             }
         }
     }
 
     fn reapply_software_only_gamma(&self) {
         for m in self.manager.monitors() {
-            if !m.supports_ddcci && m.brightness < 100 {
-                let _ = apply_monitor_gamma(&m.device_name, m.brightness.min(100), KELVIN_MAX);
+            if !m.supports_ddcci && (m.brightness < 100 || m.contrast != 50) {
+                let _ = apply_monitor_gamma_full(
+                    &m.device_name,
+                    m.brightness.min(100),
+                    m.contrast.min(100),
+                    KELVIN_MAX,
+                );
             }
         }
     }
@@ -578,7 +584,8 @@ impl LumenUi {
                     if let Some(m) = self.manager.monitors().iter().find(|m| m.id == id) {
                         let k = self.config.kelvin.clamp(KELVIN_MIN, KELVIN_MAX);
                         let gamma_b = if m.supports_ddcci { 100 } else { pct };
-                        let _ = apply_monitor_gamma(&m.device_name, gamma_b, k);
+                        let gamma_c = if m.supports_ddcci { 50 } else { m.contrast };
+                        let _ = apply_monitor_gamma_full(&m.device_name, gamma_b, gamma_c, k);
                     }
                 }
                 self.active_preset = None;

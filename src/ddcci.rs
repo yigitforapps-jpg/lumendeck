@@ -304,11 +304,12 @@ impl MonitorManager {
             }
         }
 
-        // Software gamma dimming fallback (preserves active Kelvin temperature).
+        // Software gamma dimming fallback (preserves active contrast & Kelvin temperature).
         self.monitors[id].brightness = clamped;
-        let ok = gamma::apply_monitor_gamma(
+        let ok = gamma::apply_monitor_gamma_full(
             &self.monitors[id].device_name,
             clamped,
+            self.monitors[id].contrast,
             gamma::current_kelvin(),
         );
         if ok {
@@ -339,18 +340,30 @@ impl MonitorManager {
                     self.monitors[id].contrast = clamped;
                     return Ok(());
                 }
-                return Err(format!(
-                    "Failed to set DDC/CI contrast on {}",
-                    self.monitors[id].name
-                ));
             }
         }
 
+        // Software gamma contrast fallback — works live on laptop panels & non-DDC/CI monitors!
         self.monitors[id].contrast = clamped;
-        Err(format!(
-            "Monitor '{}' does not support hardware DDC/CI contrast",
-            self.monitors[id].name
-        ))
+        let gamma_b = if self.monitors[id].supports_ddcci {
+            100
+        } else {
+            self.monitors[id].brightness
+        };
+        let ok = gamma::apply_monitor_gamma_full(
+            &self.monitors[id].device_name,
+            gamma_b,
+            clamped,
+            gamma::current_kelvin(),
+        );
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "Software gamma contrast not supported for {}",
+                self.monitors[id].device_name
+            ))
+        }
     }
 
     pub fn set_all_brightness(&mut self, pct: u32) {
